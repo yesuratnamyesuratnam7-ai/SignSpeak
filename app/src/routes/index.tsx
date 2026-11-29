@@ -21,6 +21,128 @@ const samplePhrases = [
   { sign: "NO", text: "No." },
 ];
 
+/* ---------- Hand-shape recognition (teach-your-own-signs) ---------- */
+
+const MP_VERSION = "0.10.14";
+const MP_BASE = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${MP_VERSION}`;
+const MP_MODEL = "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task";
+const STORAGE_KEY = "signspeak-taught-signs-v1";
+const SAMPLES_PER_SIGN = 40; // frames captured each time you record a sign
+const K_NEIGHBOURS = 7; // how many closest examples vote
+const MATCH_MAX_DISTANCE = 0.9; // lower = stricter matching, higher = more forgiving
+const STABLE_FRAMES = 7; // out of the last 10 frames must agree before a word is added
+
+type Landmark = { x: number; y: number; z: number };
+type Sample = { label: string; v: number[] };
+
+let landmarkerPromise: Promise<any> | null = null;
+
+function getHandLandmarker(): Promise<any> {
+  if (!landmarkerPromise) {
+    landmarkerPromise = (async () => {
+      const mod: any = await import(/* @vite-ignore */ `${MP_BASE}/vision_bundle.mjs`);
+      const fileset = await mod.FilesetResolver.forVisionTasks(`${MP_BASE}/wasm`);
+      const make = (delegate: "GPU" | "CPU") =>
+        mod.HandLandmarker.createFromOptions(fileset, {
+          baseOptions: { modelAssetPath: MP_MODEL, delegate },
+          runningMode: "VIDEO",
+          numHands: 2,
+        });
+      try {
+        return await make("GPU");
+      } catch {
+        return await make("CPU");
+      }
+    })().catch((error) => {
+      landmarkerPromise = null;
+      throw error;
+    });
+  }
+  return landmarkerPromise;
+}
+
+// Turns up to two hands into a fixed-size list of numbers that describes the hand shape,
+// independent of where the hand is in the frame or how far it is from the camera.
+function toVector(hands: Landmark[][]): number[] {
+  const sorted = hands.slice(0, 2).sort((a, b) => a[0].x - b[0].x);
+  const out: number[] = [];
+  for (let i = 0; i < 2; i++) {
+    const hand = sorted[i];
+    if (!hand) {
+      for (let k = 0; k < 43; k++) out.push(0);
+      continue;
+    }
+    const wrist = hand[0];
+    let scale = 0;
+    for (const p of hand) scale = Math.max(scale, Math.hypot(p.x - wrist.x, p.y - wrist.y));
+    if (!scale) scale = 1;
+    out.push(1);
+    for (const p of hand) out.push(Math.round(((p.x - wrist.x) / scale) * 1000) / 1000, Math.round(((p.y - wrist.y) / scale) * 1000) / 1000);
+  }
+  return out;
+}
+
+function distance(a: number[], b: number[]): number {
+  let sum = 0;
+  const n = Math.min(a.length, b.length);
+  for (let i = 0; i < n; i++) {
+    const d = a[i] - b[i];
+    sum += d * d;
+  }
+  return Math.sqrt(sum);
+}
+
+function classify(vec: number[], samples: Sample[]): string | null {
+  if (!samples.length) return null;
+  const nearest = samples
+    .map((s) => ({ label: s.label, d: distance(vec, s.v) }))
+    .sort((x, y) => x.d - y.d)
+    .slice(0, K_NEIGHBOURS);
+  const votes = new Map<string, { n: number; sum: number }>();
+  for (const item of nearest) {
+    const entry = votes.get(item.label) ?? { n: 0, sum: 0 };
+    entry.n += 1;
+    entry.sum += item.d;
+    votes.set(item.label, entry);
+  }
+  let best: string | null = null;
+  let bestN = 0;
+  let bestAvg = Infinity;
+  for (const [label, entry] of Array.from(votes.entries())) {
+    const avg = entry.sum / entry.n;
+    if (entry.n > bestN || (entry.n === bestN && avg < bestAvg)) {
+      best = label;
+      bestN = entry.n;
+      bestAvg = avg;
+    }
+  }
+  return best !== null && bestAvg <= MATCH_MAX_DISTANCE ? best : null;
+}
+
+function loadSamples(): Sample[] {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed.filter((s) => s && typeof s.label === "string" && Array.isArray(s.v)) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveSamples(samples: Sample[]) {
+  try {
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(samples));
+  } catch {
+    /* storage unavailable: signs just won't persist */
+  }
+}
+
+function summarise(samples: Sample[]): { label: string; count: number }[] {
+  const counts = new Map<string, number>();
+  for (const s of samples) counts.set(s.label, (counts.get(s.label) ?? 0) + 1);
+  return Array.from(counts, ([label, count]) => ({ label, count }));
+}
+
 function SignSpeakHome() {
   const videoRef = useRef<HTMLVideoElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -35,13 +157,152 @@ function SignSpeakHome() {
   const [speechSupported, setSpeechSupported] = useState(false);
   const [activeTab, setActiveTab] = useState("studio");
 
+  const samplesRef = useRef<Sample[]>([]);
+  const recordingRef = useRef<{ label: string; count: number } | null>(null);
+  const historyRef = useRef<string[]>([]);
+  const lastCommittedRef = useRef<string | null>(null);
+  const handsVisibleRef = useRef(false);
+  const liveGuessRef = useRef("");
+  const [taught, setTaught] = useState<{ label: string; count: number }[]>([]);
+  const [newSign, setNewSign] = useState("");
+  const [recordProgress, setRecordProgress] = useState<number | null>(null);
+  const [trackerStatus, setTrackerStatus] = useState<"off" | "loading" | "ready" | "error">("off");
+  const [handsVisible, setHandsVisible] = useState(false);
+  const [liveGuess, setLiveGuess] = useState("");
+
   useEffect(() => {
     setSpeechSupported(typeof window !== "undefined" && ("SpeechRecognition" in window || "webkitSpeechRecognition" in window));
+    samplesRef.current = loadSamples();
+    setTaught(summarise(samplesRef.current));
     return () => {
       streamRef.current?.getTracks().forEach((track) => track.stop());
       recognitionRef.current?.stop?.();
     };
   }, []);
+
+  const tracking = cameraOn && mode === "sign";
+
+  useEffect(() => {
+    if (!tracking) {
+      cancelRecording();
+      setTrackerStatus("off");
+      return;
+    }
+    let cancelled = false;
+    let frame = 0;
+    setTrackerStatus("loading");
+    getHandLandmarker()
+      .then((landmarker) => {
+        if (cancelled) return;
+        setTrackerStatus("ready");
+        let lastTime = -1;
+        const tick = () => {
+          if (cancelled) return;
+          const video = videoRef.current;
+          if (video && video.readyState >= 2 && video.currentTime !== lastTime) {
+            lastTime = video.currentTime;
+            try {
+              const result = landmarker.detectForVideo(video, performance.now());
+              handleFrame((result?.landmarks ?? []) as Landmark[][]);
+            } catch {
+              /* skip a bad frame */
+            }
+          }
+          frame = requestAnimationFrame(tick);
+        };
+        tick();
+      })
+      .catch(() => {
+        if (!cancelled) setTrackerStatus("error");
+      });
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(frame);
+    };
+  }, [tracking]);
+
+  function handleFrame(hands: Landmark[][]) {
+    const visible = hands.length > 0;
+    if (visible !== handsVisibleRef.current) {
+      handsVisibleRef.current = visible;
+      setHandsVisible(visible);
+    }
+    const vec = visible ? toVector(hands) : null;
+
+    const recording = recordingRef.current;
+    if (recording) {
+      if (vec) {
+        samplesRef.current.push({ label: recording.label, v: vec });
+        recording.count += 1;
+        setRecordProgress(recording.count);
+        if (recording.count >= SAMPLES_PER_SIGN) {
+          recordingRef.current = null;
+          saveSamples(samplesRef.current);
+          setTaught(summarise(samplesRef.current));
+          setRecordProgress(null);
+          setNewSign("");
+        }
+      }
+      return;
+    }
+
+    const history = historyRef.current;
+    if (!vec) {
+      history.length = 0;
+      lastCommittedRef.current = null;
+      if (liveGuessRef.current) {
+        liveGuessRef.current = "";
+        setLiveGuess("");
+      }
+      return;
+    }
+    const guess = classify(vec, samplesRef.current) ?? "";
+    history.push(guess);
+    if (history.length > 10) history.shift();
+    if (guess !== liveGuessRef.current) {
+      liveGuessRef.current = guess;
+      setLiveGuess(guess);
+    }
+    const tally = new Map<string, number>();
+    for (const item of history) if (item) tally.set(item, (tally.get(item) ?? 0) + 1);
+    for (const [label, count] of Array.from(tally.entries())) {
+      if (count >= STABLE_FRAMES && label !== lastCommittedRef.current) {
+        lastCommittedRef.current = label;
+        setSelectedPhrase(null);
+        setTranslation((previous) => (previous ? `${previous} ${label}` : label));
+      }
+    }
+  }
+
+  function startRecording() {
+    const label = newSign.trim();
+    if (!label || trackerStatus !== "ready") return;
+    recordingRef.current = { label, count: 0 };
+    historyRef.current.length = 0;
+    setRecordProgress(0);
+  }
+
+  function cancelRecording() {
+    const recording = recordingRef.current;
+    if (recording) {
+      samplesRef.current = samplesRef.current.slice(0, samplesRef.current.length - recording.count);
+    }
+    recordingRef.current = null;
+    setRecordProgress(null);
+  }
+
+  function forgetSign(label: string) {
+    samplesRef.current = samplesRef.current.filter((s) => s.label !== label);
+    saveSamples(samplesRef.current);
+    setTaught(summarise(samplesRef.current));
+  }
+
+  function clearMessage() {
+    setTranslation("");
+    setDraft("");
+    setSelectedPhrase(null);
+    lastCommittedRef.current = null;
+  }
 
   async function startCamera() {
     setCameraError("");
@@ -150,11 +411,31 @@ function SignSpeakHome() {
               <p>{translation || "Your words will find their way here."}</p>
               <span className="ss-output-foot">{selectedPhrase ? "Sample phrase selected" : "Waiting for input"}</span>
             </div>
-            {mode === "sign" ? <div className="ss-gesture-picker"><div className="ss-picker-label">TRY A SAMPLE PHRASE <span>DEMO INPUT</span></div><div className="ss-phrase-chips">{samplePhrases.map((phrase) => <button key={phrase.sign} className={selectedPhrase?.sign === phrase.sign ? "ss-phrase-chip is-selected" : "ss-phrase-chip"} onClick={() => choosePhrase(phrase)}>{phrase.sign}</button>)}</div><p className="ss-model-note">The sample buttons demonstrate the translation flow. Automatic ISL recognition is not connected yet.</p></div> : <div className="ss-voice-box"><label htmlFor="ss-draft">Speak or type a message</label><textarea id="ss-draft" value={draft} onChange={(event) => { setDraft(event.target.value); setTranslation(event.target.value); }} placeholder="Type what you want to say..." rows={3} /><div className="ss-voice-actions"><button className="ss-button ss-button-soft" onClick={startListening} disabled={!speechSupported || listening}>{listening ? "Listening…" : "◎ Speak"}</button><button className="ss-button ss-button-primary" onClick={() => speak(draft)} disabled={!draft.trim()}>Play voice <span>↗</span></button></div>{!speechSupported && <small className="ss-model-note">Speech recognition is not supported in this browser. You can still type and play your message.</small>}</div>}
+            {mode === "sign" ? <div className="ss-gesture-picker">
+              <div className="ss-picker-label">TEACH &amp; RECOGNISE SIGNS <span>{trackerStatus === "ready" ? (handsVisible ? "HAND SEEN" : "SHOW A HAND") : trackerStatus === "loading" ? "LOADING…" : trackerStatus === "error" ? "UNAVAILABLE" : "CAMERA OFF"}</span></div>
+              {!cameraOn && <p className="ss-model-note">Turn on the camera first. Then teach SignSpeak a sign and it will recognise it.</p>}
+              {trackerStatus === "error" && <p className="ss-inline-error" role="alert">Hand tracking could not load. Check your internet connection and reload the page.</p>}
+              {cameraOn && trackerStatus !== "error" && <>
+                <label htmlFor="ss-new-sign" className="ss-model-note">1. Type what the sign means. 2. Tap Record and hold the sign in view. Move your hand slightly while it records.</label>
+                <input id="ss-new-sign" value={newSign} onChange={(event) => setNewSign(event.target.value)} placeholder="e.g. Hello" disabled={recordProgress !== null} style={{ width: "100%", marginTop: 8, padding: "11px 12px", borderRadius: 10, border: "1px solid currentColor", background: "transparent", color: "inherit", font: "inherit", fontSize: 13 }} />
+                <div className="ss-voice-actions">
+                  {recordProgress === null
+                    ? <button className="ss-button ss-button-primary" onClick={startRecording} disabled={!newSign.trim() || trackerStatus !== "ready"}>● Record sign</button>
+                    : <button className="ss-button ss-button-soft" onClick={cancelRecording}>Cancel ({recordProgress}/{SAMPLES_PER_SIGN})</button>}
+                </div>
+                {recordProgress !== null && <p className="ss-model-note" role="status">Recording… keep your hand in view{recordProgress === 0 ? " (waiting for a hand)" : ""}.</p>}
+                {liveGuess && recordProgress === null && <p className="ss-model-note" role="status">Seeing: <b>{liveGuess}</b></p>}
+              </>}
+              {taught.length > 0 && <div className="ss-phrase-chips" aria-label="Signs you have taught">{taught.map((item) => <span key={item.label} className="ss-phrase-chip">{item.label} <button className="ss-quiet-button" onClick={() => forgetSign(item.label)} aria-label={`Forget ${item.label}`}>✕</button></span>)}</div>}
+              {translation && <div className="ss-voice-actions"><button className="ss-button ss-button-soft" onClick={clearMessage}>Clear message</button></div>}
+              <div className="ss-picker-label" style={{ marginTop: 18 }}>DEMO PHRASES <span>MANUAL</span></div>
+              <div className="ss-phrase-chips">{samplePhrases.map((phrase) => <button key={phrase.sign} className={selectedPhrase?.sign === phrase.sign ? "ss-phrase-chip is-selected" : "ss-phrase-chip"} onClick={() => choosePhrase(phrase)}>{phrase.sign}</button>)}</div>
+              <p className="ss-model-note">SignSpeak recognises only the hand shapes you teach it, as still signs. It is not a trained ISL model, and the demo phrase buttons above are manual.</p>
+            </div> : <div className="ss-voice-box"><label htmlFor="ss-draft">Speak or type a message</label><textarea id="ss-draft" value={draft} onChange={(event) => { setDraft(event.target.value); setTranslation(event.target.value); }} placeholder="Type what you want to say..." rows={3} /><div className="ss-voice-actions"><button className="ss-button ss-button-soft" onClick={startListening} disabled={!speechSupported || listening}>{listening ? "Listening…" : "◎ Speak"}</button><button className="ss-button ss-button-primary" onClick={() => speak(draft)} disabled={!draft.trim()}>Play voice <span>↗</span></button></div>{!speechSupported && <small className="ss-model-note">Speech recognition is not supported in this browser. You can still type and play your message.</small>}</div>}
             <div className="ss-translation-bottom"><button className="ss-speak-button" onClick={() => speak(translation)} disabled={!translation.trim()}> <span>◖</span> Speak translation</button><span>Audio stays on this device</span></div>
           </div>
         </div>
-        <div className="ss-truth-note"><span>i</span><p><b>Prototype note:</b> Live camera preview and browser speech tools work here. A trained Indian Sign Language (ISL) recognition model is still required for automatic sign-to-text translation. Sample phrases are manual demo inputs, not AI predictions.</p></div>
+        <div className="ss-truth-note"><span>i</span><p><b>Prototype note:</b> Sign-to-text works by matching hand shapes against signs you teach it on this device. It handles still hand shapes only, not movement, and it is not a trained Indian Sign Language (ISL) model. Taught signs are saved in this browser and never uploaded. Demo phrase buttons are manual inputs, not predictions.</p></div>
       </section>
 
 
