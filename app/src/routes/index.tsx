@@ -119,6 +119,39 @@ function classify(vec: number[], samples: Sample[]): string | null {
   return best !== null && bestAvg <= MATCH_MAX_DISTANCE ? best : null;
 }
 
+// Ready-made signs: no recording needed. Works out which fingers are open or closed.
+function fingerStates(h: Landmark[]) {
+  const d = (a: Landmark, b: Landmark) => Math.hypot(a.x - b.x, a.y - b.y);
+  const wrist = h[0];
+  const open = (tip: number, pip: number) => d(h[tip], wrist) > d(h[pip], wrist) * 1.1;
+  return {
+    thumb: d(h[4], h[17]) > d(h[3], h[17]) * 1.1,
+    thumbUp: h[4].y < wrist.y && h[4].y < h[3].y,
+    index: open(8, 6),
+    middle: open(12, 10),
+    ring: open(16, 14),
+    pinky: open(20, 18),
+  };
+}
+
+function builtinGuess(hands: Landmark[][]): string | null {
+  const states = hands.slice(0, 2).map(fingerStates);
+  const isOpen = (f: ReturnType<typeof fingerStates>) => f.thumb && f.index && f.middle && f.ring && f.pinky;
+  const isFist = (f: ReturnType<typeof fingerStates>) => !f.index && !f.middle && !f.ring && !f.pinky && !f.thumb;
+  if (states.length === 2) {
+    if ((isOpen(states[0]) && isFist(states[1])) || (isFist(states[0]) && isOpen(states[1]))) return "Help";
+    return null;
+  }
+  const f = states[0];
+  if (!f) return null;
+  if (isOpen(f)) return "Hello";
+  if (isFist(f)) return "Yes";
+  if (f.thumb && f.thumbUp && !f.index && !f.middle && !f.ring && !f.pinky) return "Good";
+  if (f.index && !f.middle && !f.ring && !f.pinky) return "No";
+  if (f.index && f.middle && !f.ring && !f.pinky) return "Peace";
+  return null;
+}
+
 function loadSamples(): Sample[] {
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
@@ -256,7 +289,7 @@ function SignSpeakHome() {
       }
       return;
     }
-    const guess = classify(vec, samplesRef.current) ?? "";
+    const guess = classify(vec, samplesRef.current) ?? builtinGuess(hands) ?? "";
     history.push(guess);
     if (history.length > 10) history.shift();
     if (guess !== liveGuessRef.current) {
@@ -430,12 +463,12 @@ function SignSpeakHome() {
               {translation && <div className="ss-voice-actions"><button className="ss-button ss-button-soft" onClick={clearMessage}>Clear message</button></div>}
               <div className="ss-picker-label" style={{ marginTop: 18 }}>DEMO PHRASES <span>MANUAL</span></div>
               <div className="ss-phrase-chips">{samplePhrases.map((phrase) => <button key={phrase.sign} className={selectedPhrase?.sign === phrase.sign ? "ss-phrase-chip is-selected" : "ss-phrase-chip"} onClick={() => choosePhrase(phrase)}>{phrase.sign}</button>)}</div>
-              <p className="ss-model-note">SignSpeak recognises only the hand shapes you teach it, as still signs. It is not a trained ISL model, and the demo phrase buttons above are manual.</p>
+              <p className="ss-model-note">Ready-made hand shapes: open palm = Hello, fist = Yes, thumbs up = Good, one finger up = No, V sign = Peace, open palm + fist (two hands) = Help. Signs you teach take priority. These are simple still shapes, not a trained ISL model, and the demo phrase buttons are manual.</p>
             </div> : <div className="ss-voice-box"><label htmlFor="ss-draft">Speak or type a message</label><textarea id="ss-draft" value={draft} onChange={(event) => { setDraft(event.target.value); setTranslation(event.target.value); }} placeholder="Type what you want to say..." rows={3} /><div className="ss-voice-actions"><button className="ss-button ss-button-soft" onClick={startListening} disabled={!speechSupported || listening}>{listening ? "Listening…" : "◎ Speak"}</button><button className="ss-button ss-button-primary" onClick={() => speak(draft)} disabled={!draft.trim()}>Play voice <span>↗</span></button></div>{!speechSupported && <small className="ss-model-note">Speech recognition is not supported in this browser. You can still type and play your message.</small>}</div>}
             <div className="ss-translation-bottom"><button className="ss-speak-button" onClick={() => speak(translation)} disabled={!translation.trim()}> <span>◖</span> Speak translation</button><span>Audio stays on this device</span></div>
           </div>
         </div>
-        <div className="ss-truth-note"><span>i</span><p><b>Prototype note:</b> Sign-to-text works by matching hand shapes against signs you teach it on this device. It handles still hand shapes only, not movement, and it is not a trained Indian Sign Language (ISL) model. Taught signs are saved in this browser and never uploaded. Demo phrase buttons are manual inputs, not predictions.</p></div>
+        <div className="ss-truth-note"><span>i</span><p><b>Prototype note:</b> Sign-to-text uses a few ready-made hand shapes plus signs you teach it on this device. It handles still hand shapes only, not movement, and it is not a trained Indian Sign Language (ISL) model. Taught signs are saved in this browser and never uploaded. Demo phrase buttons are manual inputs, not predictions.</p></div>
       </section>
 
 
