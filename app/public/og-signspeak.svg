@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
+  <rect width="1200" height="630" fill="#F6F8F5"/>
+  <circle cx="900" cy="310" r="250" fill="#EAF0EB"/>
+  <circle cx="900" cy="310" r="190" fill="none" stroke="#D5E0D7" stroke-width="2"/>
+  <circle cx="900" cy="310" r="130" fill="none" stroke="#D5E0D7" stroke-width="2"/>
+  <path d="M810 360 C850 260 880 220 920 220 C960 220 990 270 1025 355" fill="none" stroke="#172B25" stroke-width="17" stroke-linecap="round"/>
+  <path d="M850 345 L850 260 M900 330 L900 210 M950 338 L950 235" fill="none" stroke="#D85C4A" stroke-width="12" stroke-linecap="round"/>
+  <rect x="80" y="82" width="48" height="48" rx="24" fill="#172B25"/>
+  <path d="M92 108 Q104 86 116 108" fill="none" stroke="#F6F8F5" stroke-width="4" stroke-linecap="round"/>
+  <circle cx="95" cy="116" r="3.5" fill="#D85C4A"/><circle cx="104" cy="120" r="3.5" fill="#D85C4A"/><circle cx="113" cy="116" r="3.5" fill="#D85C4A"/>
+  <text x="148" y="117" font-family="Arial,sans-serif" font-size="34" font-weight="700" letter-spacing="-2" fill="#172B25">sign<tspan fill="#D85C4A">speak</tspan></text>
+  <text x="80" y="300" font-family="Arial,sans-serif" font-size="76" font-weight="700" letter-spacing="-4" fill="#172B25">Let every sign</text>
+  <text x="80" y="385" font-family="Arial,sans-serif" font-size="76" font-weight="700" letter-spacing="-4" fill="#D85C4A">be understood.</text>
+  <text x="84" y="455" font-family="Arial,sans-serif" font-size="22" fill="#718078">A more human way to connect.</text>
+  <text x="84" y="555" font-family="Arial,sans-serif" font-size="13" letter-spacing="3" font-weight="700" fill="#718078">CAMERA-FIRST COMMUNICATION STUDIO</text>
+</svg>
