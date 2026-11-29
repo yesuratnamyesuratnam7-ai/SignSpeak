@@ -1,4 +1,5 @@
 import { tanstackStart } from "@tanstack/react-start/plugin/vite";
+import netlify from "@netlify/vite-plugin-tanstack-start";
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import {
@@ -100,6 +101,9 @@ export default defineConfig(({ command, mode }) => {
       tanstackStart({
         server: { entry: "server" },
       }),
+      // Netlify adapter: turns the SSR bundle (dist/server/server.js) into a
+      // Netlify Function and serves dist/client as static assets.
+      netlify(),
       higgsfieldDesignInspectorVitePlugin(designInspectorEnabled),
       react({
         babel: {

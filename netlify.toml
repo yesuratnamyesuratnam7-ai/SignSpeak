@@ -1,0 +1,12 @@
+# SignSpeak is a TanStack Start (Vite) SSR app that lives in app/ and uses Bun.
+# The @netlify/vite-plugin-tanstack-start plugin (see app/vite.config.ts) turns
+# the SSR server bundle into a Netlify Function during `vite build`.
+[build]
+  base = "app"
+  command = "bun run build"
+  # Relative to the base directory: app/dist/client holds the static assets.
+  publish = "dist/client"
+
+[build.environment]
+  # Vite 8 requires Node >= 20.19; pin the Node version the build was verified with.
+  NODE_VERSION = "24"
