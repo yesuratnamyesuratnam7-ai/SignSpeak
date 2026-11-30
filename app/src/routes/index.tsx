@@ -32,6 +32,13 @@ const K_NEIGHBOURS = 7; // how many closest examples vote
 const MATCH_MAX_DISTANCE = 0.9; // lower = stricter matching, higher = more forgiving
 const STABLE_FRAMES = 7; // out of the last 10 frames must agree before a word is added
 
+// Word model trained in Colab on the INCLUDE ISL video dataset (Greetings). Files live in app/public.
+const TF_URL = "https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js";
+const WORD_MODEL_URL = "/signspeak-isl-model.json";
+const WORD_IMG = 224;
+const WORD_LABELS = ["ALRIGHT", "GOOD AFTERNOON", "GOOD EVENING", "GOOD MORNING", "GOOD NIGHT", "HELLO", "HOW ARE YOU", "PLEASED", "THANK YOU"]; // same order as metadata.json
+const WORD_MIN_CONFIDENCE = 0.8; // the word model must be at least this sure before it counts
+
 type Landmark = { x: number; y: number; z: number };
 type Sample = { label: string; v: number[] };
 
@@ -176,6 +183,38 @@ function summarise(samples: Sample[]): { label: string; count: number }[] {
   return Array.from(counts, ([label, count]) => ({ label, count }));
 }
 
+let tfPromise: Promise<any> | null = null;
+
+function loadTf(): Promise<any> {
+  if (!tfPromise) {
+    tfPromise = new Promise((resolve, reject) => {
+      if ((window as any).tf) return resolve((window as any).tf);
+      const script = document.createElement("script");
+      script.src = TF_URL;
+      script.onload = () => resolve((window as any).tf);
+      script.onerror = () => {
+        tfPromise = null;
+        reject(new Error("Could not load TensorFlow.js"));
+      };
+      document.head.appendChild(script);
+    });
+  }
+  return tfPromise;
+}
+
+// The model was trained on whole frames squashed to 224x224, so we do the same here (no cropping).
+function predictWord(ctx: { tf: any; model: any }, video: HTMLVideoElement): { label: string; p: number } | null {
+  const { tf, model } = ctx;
+  const probs: ArrayLike<number> = tf.tidy(() => {
+    const img = tf.image.resizeBilinear(tf.browser.fromPixels(video).toFloat(), [WORD_IMG, WORD_IMG]).expandDims(0);
+    return (model.predict(img) as any).dataSync();
+  });
+  let best = 0;
+  for (let i = 1; i < probs.length; i++) if (probs[i] > probs[best]) best = i;
+  const label = WORD_LABELS[best];
+  return label ? { label, p: probs[best] } : null;
+}
+
 function SignSpeakHome() {
   const videoRef = useRef<HTMLVideoElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -202,6 +241,13 @@ function SignSpeakHome() {
   const [trackerStatus, setTrackerStatus] = useState<"off" | "loading" | "ready" | "error">("off");
   const [handsVisible, setHandsVisible] = useState(false);
   const [liveGuess, setLiveGuess] = useState("");
+  const wordModelRef = useRef<{ tf: any; model: any } | null>(null);
+  const wordOnRef = useRef(false);
+  const wordGuessRef = useRef<{ label: string; p: number } | null>(null);
+  const wordShownRef = useRef("");
+  const frameCountRef = useRef(0);
+  const [wordModel, setWordModel] = useState<"off" | "loading" | "ready" | "error">("off");
+  const [wordShown, setWordShown] = useState("");
 
   useEffect(() => {
     setSpeechSupported(typeof window !== "undefined" && ("SpeechRecognition" in window || "webkitSpeechRecognition" in window));
@@ -234,6 +280,8 @@ function SignSpeakHome() {
           const video = videoRef.current;
           if (video && video.readyState >= 2 && video.currentTime !== lastTime) {
             lastTime = video.currentTime;
+            frameCountRef.current += 1;
+            if (wordOnRef.current && wordModelRef.current && frameCountRef.current % 4 === 0) updateWord(video);
             try {
               const result = landmarker.detectForVideo(video, performance.now());
               handleFrame((result?.landmarks ?? []) as Landmark[][]);
@@ -289,7 +337,9 @@ function SignSpeakHome() {
       }
       return;
     }
-    const guess = classify(vec, samplesRef.current) ?? builtinGuess(hands) ?? "";
+    const wordGuess = wordOnRef.current ? wordGuessRef.current : null;
+    const wordLabel = wordGuess && wordGuess.p >= WORD_MIN_CONFIDENCE ? wordGuess.label : null;
+    const guess = classify(vec, samplesRef.current) ?? wordLabel ?? builtinGuess(hands) ?? "";
     history.push(guess);
     if (history.length > 10) history.shift();
     if (guess !== liveGuessRef.current) {
@@ -304,6 +354,48 @@ function SignSpeakHome() {
         setSelectedPhrase(null);
         setTranslation((previous) => (previous ? `${previous} ${label}` : label));
       }
+    }
+  }
+
+  function updateWord(video: HTMLVideoElement) {
+    try {
+      const result = wordModelRef.current ? predictWord(wordModelRef.current, video) : null;
+      wordGuessRef.current = result;
+      const shown = result ? `${result.label} ${Math.round(result.p * 10) * 10}%` : "";
+      if (shown !== wordShownRef.current) {
+        wordShownRef.current = shown;
+        setWordShown(shown);
+      }
+    } catch {
+      wordGuessRef.current = null;
+    }
+  }
+
+  async function toggleWordModel() {
+    if (wordModel === "loading") return;
+    if (wordModel === "ready") {
+      wordOnRef.current = false;
+      wordGuessRef.current = null;
+      setWordShown("");
+      setWordModel("off");
+      return;
+    }
+    if (wordModelRef.current) {
+      wordOnRef.current = true;
+      setWordModel("ready");
+      return;
+    }
+    setWordModel("loading");
+    try {
+      const tf = await loadTf();
+      const model = await tf.loadGraphModel(WORD_MODEL_URL);
+      tf.tidy(() => model.predict(tf.zeros([1, WORD_IMG, WORD_IMG, 3])));
+      wordModelRef.current = { tf, model };
+      wordOnRef.current = true;
+      setWordModel("ready");
+    } catch {
+      wordOnRef.current = false;
+      setWordModel("error");
     }
   }
 
@@ -463,6 +555,9 @@ function SignSpeakHome() {
               {translation && <div className="ss-voice-actions"><button className="ss-button ss-button-soft" onClick={clearMessage}>Clear message</button></div>}
               <div className="ss-picker-label" style={{ marginTop: 18 }}>DEMO PHRASES <span>MANUAL</span></div>
               <div className="ss-phrase-chips">{samplePhrases.map((phrase) => <button key={phrase.sign} className={selectedPhrase?.sign === phrase.sign ? "ss-phrase-chip is-selected" : "ss-phrase-chip"} onClick={() => choosePhrase(phrase)}>{phrase.sign}</button>)}</div>
+              {cameraOn && <div className="ss-voice-actions"><button className="ss-button ss-button-soft" onClick={toggleWordModel} disabled={wordModel === "loading"}>{wordModel === "ready" ? "Turn off word model" : wordModel === "loading" ? "Loading word model…" : "Try word model (experimental)"}</button></div>}
+              {wordModel === "error" && <p className="ss-inline-error" role="alert">The word model could not load. Check that the model files were uploaded to the site, and your internet connection.</p>}
+              {wordModel === "ready" && <p className="ss-model-note" role="status">Word model sees: <b>{wordShown || "…"}</b> (it counts only above {Math.round(WORD_MIN_CONFIDENCE * 100)}% and while a hand is visible). It knows: {WORD_LABELS.join(", ")}. It is weak and often wrong.</p>}
               <p className="ss-model-note">Ready-made hand shapes: open palm = Hello, fist = Yes, thumbs up = Good, one finger up = No, V sign = Peace, open palm + fist (two hands) = Help. Signs you teach take priority. These are simple still shapes, not a trained ISL model, and the demo phrase buttons are manual.</p>
             </div> : <div className="ss-voice-box"><label htmlFor="ss-draft">Speak or type a message</label><textarea id="ss-draft" value={draft} onChange={(event) => { setDraft(event.target.value); setTranslation(event.target.value); }} placeholder="Type what you want to say..." rows={3} /><div className="ss-voice-actions"><button className="ss-button ss-button-soft" onClick={startListening} disabled={!speechSupported || listening}>{listening ? "Listening…" : "◎ Speak"}</button><button className="ss-button ss-button-primary" onClick={() => speak(draft)} disabled={!draft.trim()}>Play voice <span>↗</span></button></div>{!speechSupported && <small className="ss-model-note">Speech recognition is not supported in this browser. You can still type and play your message.</small>}</div>}
             <div className="ss-translation-bottom"><button className="ss-speak-button" onClick={() => speak(translation)} disabled={!translation.trim()}> <span>◖</span> Speak translation</button><span>Audio stays on this device</span></div>
